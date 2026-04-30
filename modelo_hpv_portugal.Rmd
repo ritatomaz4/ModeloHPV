@@ -1,0 +1,331 @@
+---
+title: "Projecting Cervical Cancer Incidence in Portugal"
+subtitle: "A Dynamic Compartmental Modelling Study (2018–2050)"
+author: "Rita Tomaz"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    theme: cosmo
+    code_folding: hide
+    fig_caption: true
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+setwd(dirname(rstudioapi::getSourceEditorContext()$path))
+
+library(deSolve)
+library(tidyverse)
+library(plotly)
+library(knitr)
+library(kableExtra)
+library(DiagrammeR)
+
+source("inputs.R")
+source("model.R")
+source("outputs.R")
+```
+
+# Introdução
+
+O cancro do colo do útero (CCU) é causado pelo HPV de alto risco oncogénico (HR-HPV) em virtualmente todos os casos. Em 2020, a OMS definiu eliminação como incidência < 4 casos por 100 000 mulheres-ano, com alvos 90-70-90 (vacinação, rastreio, tratamento).
+
+Portugal introduziu a vacinação HPV no PNV em 2008 (alargada aos rapazes em 2020), com coberturas > 90% nas principais coortes. A estratégia de 2026 prevê catch-up até aos 26 anos para ambos os sexos.
+
+Este estudo projecta a incidência de CCU em Portugal Continental até 2050 sob três cenários de vacinação e rastreio.
+
+---
+
+# Métodos
+
+## Estrutura do modelo
+
+Modelo determinístico dinâmico compartmental, estratificado por sexo e idade (0–99 anos), com dois subsistemas acoplados: transmissão HPV (ambos os sexos) e história natural do CCU (mulheres).
+
+### Compartimentos
+
+**Ambos os sexos:** S (susceptíveis), V (vacinados), I (infetados), R (imunes)
+
+**Mulheres (adicionais):** CIN1, CIN2/3, CCU
+
+### Diagrama de fluxo
+
+```{r fig-modelo, fig.cap="Estrutura do modelo HPV. Setas tracejadas: intervenções. CCU não contribui para a transmissão.", echo=FALSE}
+grViz("
+digraph modelo_hpv {
+  graph [rankdir=LR, fontname='Arial', bgcolor='transparent', pad=0.3]
+  node  [fontname='Arial', fontsize=11, style=filled, penwidth=0.8, margin='0.1,0.05']
+  edge  [fontname='Arial', fontsize=9, penwidth=0.9]
+
+  subgraph cluster_fem {
+    label='Mulheres'; fontsize=12; fontname='Arial'
+    style=dashed; color='#888888'; margin=12
+    Sf   [label='S', fillcolor='#DBEAFE', color='#3B82F6']
+    Vf   [label='V', fillcolor='#DCFCE7', color='#16A34A']
+    If   [label='I', fillcolor='#FEF9C3', color='#CA8A04']
+    Rf   [label='R', fillcolor='#D1FAE5', color='#059669']
+    CIN1 [label='CIN1', fillcolor='#FED7AA', color='#EA580C']
+    CIN23[label='CIN2/3', fillcolor='#FECACA', color='#DC2626']
+    CCUf [label='CCU', fillcolor='#F3E8FF', color='#7C3AED', penwidth=1.5]
+  }
+  subgraph cluster_masc {
+    label='Homens'; fontsize=12; fontname='Arial'
+    style=dashed; color='#888888'; margin=12
+    Sm [label='S', fillcolor='#DBEAFE', color='#3B82F6']
+    Vm [label='V', fillcolor='#DCFCE7', color='#16A34A']
+    Im [label='I', fillcolor='#FEF9C3', color='#CA8A04']
+    Rm [label='R', fillcolor='#D1FAE5', color='#059669']
+  }
+  Sf->If [label='λf']; Sf->Vf [label='υf', style=dashed, color='#16A34A']
+  If->Rf [label='γω']; If->CIN1 [label='πI→1']
+  CIN1->CIN23 [label='π1→23']; CIN23->CCUf [label='π23→C']
+  If->Sf [label='γ(1-ω)', style=dotted, color='#6B7280']
+  CIN1->If [label='ρ1', style=dotted, color='#6B7280']
+  CIN23->CIN1 [label='ρ23→1', style=dotted, color='#6B7280']
+  Rf->If [label='ρr·λf', style=dotted, color='#6B7280']
+  CIN23->Sf [label='rastreio', style=dashed, color='#3B82F6', constraint=false]
+  Vf->If [label='(1-η)λf', style=dotted, color='#CA8A04', constraint=false]
+  Sm->Im [label='λm']; Sm->Vm [label='υm', style=dashed, color='#16A34A']
+  Im->Rm [label='γω']; Im->Sm [label='γ(1-ω)', style=dotted, color='#6B7280']
+  Rm->Im [label='ρr·λm', style=dotted, color='#6B7280']
+  Vm->Im [label='(1-η)λm', style=dotted, color='#CA8A04', constraint=false]
+  Im->If [label='λ (força\nde infecção)', style=dashed, color='#7C3AED', fontcolor='#7C3AED', constraint=false]
+}
+")
+```
+
+## Força de infecção
+
+$$\lambda(a,s,t) = \beta \cdot c(a,s) \sum_{a',s'} C(a,s,a',s') \cdot \frac{I(a',s',t)}{N(a',s',t)}$$
+
+Mistura proporcional pura: $C(a,s \to a',s') \propto c(a',s') \cdot N(a',s')$
+
+## Cenários de simulação
+
+```{r tbl-cenarios, echo=FALSE}
+data.frame(
+  Cenario   = c("S1: Status quo", "S2: Estrategia HPV 2026", "S3: Vacinacao + Rastreio"),
+  Vacinacao = c("Cobertura PNV por coorte",
+                "S1 + catch-up 2026 (F: 18-26; M: por coorte 2026-2029)",
+                "Igual a S2"),
+  Rastreio  = c("57%, idades 25-64 (fixo)",
+                "Inalterado",
+                "57% -> 70%, 2025-2030; idades 25-69")
+) |>
+  kable(col.names = c("Cenário","Vacinação","Rastreio")) |>
+  kable_styling(bootstrap_options = c("striped","hover","condensed"))
+```
+
+## Condições iniciais (t = 2018, back-calculation)
+
+| Compartimento | Total | Método |
+|:---|---:|:---|
+| Vf₀ — vacinadas | `r format(sum(Vf_0), big.mark=" ")` | Cobertura PNV por coorte (DGS/SPMS) |
+| CIN23f₀ | `r format(sum(CIN23f_0), big.mark=" ")` | 528 / π~CIN23→CCU~ |
+| CIN1f₀ | `r format(sum(CIN1f_0), big.mark=" ")` | Balanço de fluxos CIN1 ↔ CIN2/3 |
+| If₀ | `r format(sum(If_0), big.mark=" ")` | Balanço de fluxos I ↔ CIN1 ↔ CIN2/3 |
+| CCUf₀ | `r format(sum(CCUf_0), big.mark=" ")` | Óbitos / μ~CCU~ (S₅=63.7%) |
+| Rf₀ | `r format(sum(Rf_0), big.mark=" ")` | Pragmático: residual × imm_prev_f |
+| Im₀ | `r format(sum(Im_0), big.mark=" ")` | Prevalência basal (WHO) |
+
+## Parâmetros principais
+
+```{r tbl-params, echo=FALSE}
+data.frame(
+  Par   = c("β·ρ","γ","ω","ρ_reinf","η","π_I→CIN1","π_CIN1→CIN23",
+            "π_CIN23→CCU","ρ_CIN1","ρ_CIN23→CIN1","μ_CCU","sens"),
+  Val   = c("0.85","0.824","0.50","0.70","0.90","0.026","0.0934",
+            "0.04","0.133","0.126","~0.090","0.90"),
+  Descr = c("Transmissão por parceria","Clearance HPV","Fracção imunizante",
+            "Risco reinfecção","Eficácia vacinal","Progressão I→CIN1",
+            "Progressão CIN1→CIN2/3","Progressão CIN2/3→CCU",
+            "Regressão CIN1→I","Regressão CIN2/3→CIN1",
+            "Mortalidade CCU","Sensibilidade rastreio")
+) |>
+  kable(col.names = c("Parâmetro","Valor","Descrição"),
+        align = c("c","c","l")) |>
+  kable_styling(bootstrap_options = c("striped","condensed","hover"),
+                full_width = FALSE)
+```
+
+---
+
+# Resultados
+
+```{r run-model}
+C     <- build_C_proporcional(nage, pop_f, pop_m, c_f, c_m)
+p     <- build_params(C)
+times <- seq(2018, 2050, by = 1)
+
+out <- ode(y = init, times = times, func = modelo_hpv, parms = p) |>
+  as.data.frame()
+colnames(out) <- c("time", build_colnames(ages))
+agg           <- aggregate_results(out, ages, p)
+agg$scenario  <- "S1: Status quo"
+
+source("scenario_2.R"); agg_s2$scenario <- "S2: HPV Strategy 2026"
+source("scenario_3.R"); agg_s3$scenario <- "S3: Vacinacao + Rastreio"
+agg_all <- rbind(agg, agg_s2, agg_s3)
+```
+
+## Validação demográfica
+
+```{r fig-pop, fig.cap="Populacao do modelo (S1) vs projecoes INE — Portugal Continental."}
+plot_population_vs_ine(agg)
+```
+
+## Incidência CCU — ASR ESP2013
+
+```{r fig-asr, fig.cap="Incidencia CCU padronizada (ASR ESP2013). Pontos: dados observados RON 2025. Linha: limiar OMS (4/100k)."}
+cores <- c("S1: Status quo"="#e63946",
+           "S2: HPV Strategy 2026"="#457b9d",
+           "S3: Vacinacao + Rastreio"="#2a9d8f")
+obs   <- data.frame(ano=c(2018,2019,2020,2021,2022),
+                    inc=c(10.3,9.1,8.1,9.9,9.8))
+
+fig <- plot_ly()
+for (scen in unique(agg_all$scenario)) {
+  d <- filter(agg_all, scenario == scen)
+  fig <- add_trace(fig, x=d$time, y=d$incCCU_asr, type="scatter", mode="lines",
+                   name=scen, line=list(color=cores[scen], width=2.5))
+}
+fig |>
+  add_trace(data=obs, x=~ano, y=~inc, type="scatter", mode="markers",
+            name="Observado — RON 2025",
+            marker=list(color="black", size=9,
+                        line=list(color="white", width=1.5))) |>
+  add_segments(x=2018, xend=2050, y=4, yend=4,
+               line=list(color="grey", dash="dash", width=1.5),
+               name="Limiar OMS (4/100k)") |>
+  layout(yaxis=list(title="por 100 000 (ASR ESP2013)", rangemode="tozero"),
+         xaxis=list(title="Ano"), hovermode="x unified",
+         legend=list(orientation="h", y=-0.15))
+```
+
+## Incidência CCU — taxa bruta
+
+```{r fig-bruta, fig.cap="Incidencia bruta de CCU (por 100 000 mulheres-ano)."}
+fig2 <- plot_ly()
+for (scen in unique(agg_all$scenario)) {
+  d <- filter(agg_all, scenario == scen)
+  fig2 <- add_trace(fig2, x=d$time, y=d$incCCU_100k, type="scatter", mode="lines",
+                    name=scen, line=list(color=cores[scen], width=2.5))
+}
+fig2 |>
+  add_segments(x=2018, xend=2050, y=4, yend=4,
+               line=list(color="grey", dash="dash", width=1.5),
+               name="Limiar OMS (4/100k)") |>
+  layout(yaxis=list(title="por 100 000 mulheres-ano", rangemode="tozero"),
+         xaxis=list(title="Ano"), hovermode="x unified",
+         legend=list(orientation="h", y=-0.15))
+```
+
+## Compartimentos — S1
+
+```{r fig-comp, fig.cap="Evolucao dos compartimentos no cenario S1 (2018-2050)."}
+plot_compartments(agg)
+```
+
+## Tabela-resumo
+
+```{r tbl-res, echo=FALSE}
+anos_sel <- c(2018, 2020, 2025, 2030, 2035, 2040, 2045, 2050)
+
+agg_all |>
+  filter(time %in% anos_sel) |>
+  select(time, scenario, incCCU_asr, CCUf, CCU_deaths) |>
+  mutate(incCCU_asr = round(incCCU_asr, 2),
+         CCUf       = round(CCUf),
+         CCU_deaths = round(CCU_deaths, 1)) |>
+  pivot_wider(names_from  = scenario,
+              values_from = c(incCCU_asr, CCUf, CCU_deaths)) |>
+  kable(col.names = c("Ano", rep(c("S1","S2","S3"), 3)),
+        align = c("l", rep("r", 9))) |>
+  add_header_above(c(" "=1, "ASR (/100k)"=3,
+                     "CCU prevalente (N)"=3, "Obitos estimados"=3)) |>
+  kable_styling(bootstrap_options=c("striped","condensed"), font_size=12)
+```
+
+---
+
+# Discussão
+
+*[A completar — interpretação dos resultados, comparação com literatura internacional, limitações e implicações para a política de saúde.]*
+
+**Limitações principais:**
+
+- Mistura sexual proporcional pura (sem assortatividade etária)
+- Sem heterogeneidade geográfica intra-Portugal
+- Calibração formal incompleta; parâmetros de transmissão assumidos por literatura
+- Sem waning de imunidade vacinal
+- HPV tratado como grupo único (16/18-like)
+
+# Conclusões
+
+*[A completar após análise dos resultados finais.]*
+
+---
+
+# Material Suplementar {.unnumbered}
+
+## Equações do modelo {.unnumbered}
+
+**Mulheres:**
+
+$$\frac{dS_f}{dt} = B_f + \gamma(1-\omega)I_f + p_{\text{scr}}\cdot\text{sens}\cdot\text{CIN23}_f - \lambda_f S_f - v_f S_f - \mu_f S_f + \Delta S_f$$
+
+$$\frac{dI_f}{dt} = \lambda_f(S_f + \rho_r R_f + (1-\eta)V_f) + \rho_{\text{CIN1}}\text{CIN1}_f - \gamma I_f - \pi_{I\to 1} I_f - \mu_f I_f + \Delta I_f$$
+
+$$\frac{d\text{CIN1}_f}{dt} = \pi_{I\to 1} I_f + \rho_{23\to 1}\text{CIN23}_f - (\rho_1 + \pi_{1\to 23})\text{CIN1}_f - \mu_f\text{CIN1}_f + \Delta\text{CIN1}_f$$
+
+$$\frac{d\text{CIN23}_f}{dt} = \pi_{1\to 23}\text{CIN1}_f - (\rho_{23\to 1} + p_{\text{scr}}\cdot\text{sens} + \pi_{23\to C})\text{CIN23}_f - \mu_f\text{CIN23}_f + \Delta\text{CIN23}_f$$
+
+$$\frac{d\text{CCU}_f}{dt} = \pi_{23\to C}\text{CIN23}_f - \mu_C\text{CCU}_f - \mu_f\text{CCU}_f + \Delta\text{CCU}_f$$
+
+**Homens:** mesma estrutura S/I/R/V sem progressão clínica.
+
+## Assunções-chave {.unnumbered}
+
+```{r tbl-ass, echo=FALSE}
+data.frame(
+  Modulo = c("Pop. dinâmica","Pop. dinâmica","Transmissão","Transmissão",
+             "Imunidade","Imunidade","Vacinação","Vacinação",
+             "Rastreio","Rastreio","Progressão clínica"),
+  Assuncao = c(
+    "Sem migrações — estrutura etária por nascimentos, mortes e envelhecimento",
+    "Nascimentos distribuídos 1:1 por sexo biológico",
+    "Transmissão HPV inicia-se aos 15 anos",
+    "HPV-HR tratado como grupo único (HPV 16/18-like)",
+    "50% dos que fazem clearance desenvolvem imunidade parcial tipo-específica",
+    "Risco relativo de reinfecção após seroconversão: 0.70",
+    "Eficácia vacinal: redução de 90% no risco de infecção",
+    "Vacinação como processo contínuo à idade-alvo",
+    "Todas as lesões CIN2/3 detectadas são tratadas com sucesso",
+    "CIN1 não tratado; follow-up positivos: 90%",
+    "Progressão clínica pós-CCU não modelada; foco na incidência"
+  )
+) |>
+  kable(col.names=c("Módulo","Assunção"), align=c("l","l")) |>
+  kable_styling(bootstrap_options=c("striped","condensed"), font_size=11) |>
+  column_spec(1, width="3.5cm") |> column_spec(2, width="12cm")
+```
+
+## Cobertura vacinal por coorte (2018) {.unnumbered}
+
+```{r tbl-coorte, echo=FALSE}
+data.frame(
+  Idade      = as.integer(names(cov_vf_2018)),
+  Coorte     = 2018 - as.integer(names(cov_vf_2018)),
+  Cobertura  = paste0(round(cov_vf_2018*100,1),"%"),
+  N_vacinadas= Vf_0[as.integer(names(cov_vf_2018))+1]
+) |>
+  kable(col.names=c("Idade em 2018","Coorte nascimento","Cobertura","N vacinadas"),
+        align=c("c","c","r","r"),
+        format.args=list(big.mark=" ")) |>
+  kable_styling(bootstrap_options=c("striped","condensed"), full_width=FALSE)
+```
